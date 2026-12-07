@@ -1,0 +1,314 @@
+name: Build libroadrunner
+
+on:
+  push:
+  release:
+    types: [created]
+
+# roadrunner v2.11.0 is built against LLVM 13 and libroadrunner-deps v2.3.7, as upstream does.
+# LLVM is always the sys-bio prebuilt one. The dependencies are compiled here, except on macOS
+# where roadrunner is built with AppleClang against the prebuilt dependencies: link the package
+# with -lc++ there (it is in link_flags.txt).
+#
+# Each package has a single static library (roadrunner, its dependencies and the LLVM
+# libraries it needs), the C API headers in include/rr/C, and link_flags.txt with the system
+# libraries to link with. Compile with -DSTATIC_RRC.
+
+jobs:
+
+  build_linux:
+    strategy:
+      matrix:
+        os: [
+          {image: ubuntu-22.04, glibc: "2.35", llvm: ubuntu-22},
+          {image: ubuntu-24.04, glibc: "2.39", llvm: ubuntu-24},
+          {image: ubuntu-26.04, glibc: "2.43", llvm: ubuntu-24}
+        ]
+      fail-fast: false
+    runs-on: ${{ matrix.os.image }}
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Download LLVM
+      run: |
+        curl -sSL -o llvm.zip https://github.com/sys-bio/llvm-13.x/releases/download/v13.1/llvm-13.x-${{ matrix.os.llvm }}-x86_64-Release.zip
+        unzip -q llvm.zip -d llvm
+        chmod +x llvm/bin/llvm-config
+
+    - name: Compile libroadrunner dependencies
+      run: |
+        git clone --depth 1 --branch v2.3.7 --recurse-submodules https://github.com/sys-bio/libroadrunner-deps.git
+        cmake -B libroadrunner-deps/build -S libroadrunner-deps \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_INSTALL_PREFIX=${{ github.workspace }}/deps
+        cmake --build libroadrunner-deps/build --parallel 4
+        cmake --install libroadrunner-deps/build
+
+    - name: Compile roadrunner
+      run: |
+        curl -sSL https://github.com/sys-bio/roadrunner/archive/refs/tags/v2.11.0.tar.gz | tar -zx
+        cmake -B roadrunner-2.11.0/build -S roadrunner-2.11.0 \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DRR_DEPENDENCIES_INSTALL_PREFIX=${{ github.workspace }}/deps \
+          -DLLVM_INSTALL_PREFIX=${{ github.workspace }}/llvm \
+          -DBUILD_TESTS=OFF
+        cmake --build roadrunner-2.11.0/build --target roadrunner_c_api-static --parallel 4
+
+    - name: Package roadrunner
+      run: |
+        mkdir -p package/lib package/include/rr/C
+        cp roadrunner-2.11.0/wrappers/C/*.h roadrunner-2.11.0/source/rrConstants.h roadrunner-2.11.0/source/rrExporter.h package/include/rr/C/
+
+        # Everything the shared C API links with is what the static one needs
+        cd roadrunner-2.11.0/build/wrappers/C
+        libs=${{ github.workspace }}/roadrunner-2.11.0/build/lib/libroadrunner_c_api-static.a
+        flags=""
+        add_flag() { case " $flags " in *" $1 "*) ;; *) flags="$flags $1" ;; esac; }
+        set -f
+        set -- $(cat CMakeFiles/roadrunner_c_api.dir/link.txt)
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            -o) shift ;;
+            -l*|-pthread) add_flag "$1" ;;
+            -*) ;;
+            *.a) libs="$libs $(realpath "$1")" ;;
+            *.so|*.so.*) n=${1##*/}; n=${n#lib}; add_flag "-l${n%%.*}" ;;
+          esac
+          shift
+        done
+        for f in $(${{ github.workspace }}/llvm/bin/llvm-config --system-libs); do add_flag "$f"; done
+        libs=$(printf '%s\n' $libs | awk '!seen[$0]++')
+        printf '%s\n' $libs
+        { echo "create ${{ github.workspace }}/package/lib/libroadrunner_c_api.a"
+          for l in $libs; do echo "addlib $l"; done
+          echo "save"
+          echo "end"
+        } | ar -M
+        echo $flags > ${{ github.workspace }}/package/link_flags.txt
+        cat ${{ github.workspace }}/package/link_flags.txt
+
+        set +f
+        cd ${{ github.workspace }}/package
+        tar -zcvf ../roadrunner-2.11.0-linux64-glibc${{ matrix.os.glibc }}.tar.gz *
+
+    - name: Test package
+      working-directory: ode
+      run: |
+        gcc -fopenmp -c -I../package/include/rr/C test_omp_rr.c -o test_omp_rr.o
+        g++ -fopenmp test_omp_rr.o -L../package/lib -lroadrunner_c_api $(cat ../package/link_flags.txt) -o test_omp_rr
+        ./test_omp_rr 1 1 | tee test_output.txt
+        grep -q "Number of reactions" test_output.txt
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: roadrunner-2.11.0-linux64-glibc${{ matrix.os.glibc }}
+        path: ${{ github.workspace }}/package/*
+
+    - uses: actions/upload-release-asset@v1
+      if: github.event_name == 'release'
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      with:
+        upload_url: ${{ github.event.release.upload_url }}
+        asset_name: roadrunner-2.11.0-linux64-glibc${{ matrix.os.glibc }}.tar.gz
+        asset_path: ${{ github.workspace }}/roadrunner-2.11.0-linux64-glibc${{ matrix.os.glibc }}.tar.gz
+        asset_content_type: application/gzip
+
+  build_macosx:
+    strategy:
+      matrix:
+        os: [
+          {image: macos-15-intel, gcc: "15", macosx_deployment_target: "11.0", name: osx-x86_64, prebuilt: macos-15-x86_64},
+          {image: macos-15, gcc: "15", macosx_deployment_target: "11.0", name: osx-15-arm64, prebuilt: macos-14-arm64},
+          # macos-26 not working yet
+          # {image: macos-26, gcc: "15", macosx_deployment_target: "11.0", name: osx-26-arm64, prebuilt: macos-14-arm64}
+        ]
+      fail-fast: false
+    runs-on: ${{ matrix.os.image }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.os.macosx_deployment_target }}
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Download LLVM and libroadrunner dependencies
+      run: |
+        curl -sSL -o llvm.zip https://github.com/sys-bio/llvm-13.x/releases/download/v13.1/llvm-13.x-${{ matrix.os.prebuilt }}-Release.zip
+        unzip -q llvm.zip -d llvm
+        chmod +x llvm/bin/llvm-config
+        curl -sSL -o deps.zip https://github.com/sys-bio/libroadrunner-deps/releases/download/v2.3.7/libroadrunner-deps-${{ matrix.os.prebuilt }}-Release.zip
+        unzip -q deps.zip -d deps
+
+    - name: Compile roadrunner
+      run: |
+        curl -sSL https://github.com/sys-bio/roadrunner/archive/refs/tags/v2.11.0.tar.gz | tar -zx
+        cmake -B roadrunner-2.11.0/build -S roadrunner-2.11.0 \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DRR_DEPENDENCIES_INSTALL_PREFIX=${{ github.workspace }}/deps \
+          -DLLVM_INSTALL_PREFIX=${{ github.workspace }}/llvm \
+          -DBUILD_TESTS=OFF
+        cmake --build roadrunner-2.11.0/build --target roadrunner_c_api-static --parallel 4
+
+    - name: Package roadrunner
+      run: |
+        mkdir -p package/lib package/include/rr/C
+        cp roadrunner-2.11.0/wrappers/C/*.h roadrunner-2.11.0/source/rrConstants.h roadrunner-2.11.0/source/rrExporter.h package/include/rr/C/
+
+        # Everything the shared C API links with is what the static one needs
+        cd roadrunner-2.11.0/build/wrappers/C
+        libs=${{ github.workspace }}/roadrunner-2.11.0/build/lib/libroadrunner_c_api-static.a
+        flags=""
+        add_flag() { case " $flags " in *" $1 "*) ;; *) flags="$flags $1" ;; esac; }
+        set -f
+        set -- $(cat CMakeFiles/roadrunner_c_api.dir/link.txt)
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            -o|-install_name|-compatibility_version|-current_version) shift ;;
+            -framework) add_flag "-framework $2"; shift ;;
+            -l*|-pthread) add_flag "$1" ;;
+            -*) ;;
+            *.a) libs="$libs $(realpath "$1")" ;;
+            *.dylib|*.tbd) n=${1##*/}; n=${n#lib}; add_flag "-l${n%%.*}" ;;
+          esac
+          shift
+        done
+        for f in $(${{ github.workspace }}/llvm/bin/llvm-config --system-libs); do add_flag "$f"; done
+        # roadrunner and LLVM are built with libc++, PhysiCell with gcc and libstdc++
+        add_flag "-lc++"
+        libs=$(printf '%s\n' $libs | awk '!seen[$0]++')
+        printf '%s\n' $libs
+        xcrun libtool -static -no_warning_for_no_symbols -o ${{ github.workspace }}/package/lib/libroadrunner_c_api.a $libs
+        echo $flags > ${{ github.workspace }}/package/link_flags.txt
+        cat ${{ github.workspace }}/package/link_flags.txt
+
+        set +f
+        cd ${{ github.workspace }}/package
+        tar -zcvf ../roadrunner-2.11.0-${{ matrix.os.name }}.tar.gz *
+
+    - name: Test package
+      working-directory: ode
+      run: |
+        gcc-${{ matrix.os.gcc }} -fopenmp -c -I../package/include/rr/C test_omp_rr.c -o test_omp_rr.o
+        g++-${{ matrix.os.gcc }} -fopenmp test_omp_rr.o -L../package/lib -lroadrunner_c_api $(cat ../package/link_flags.txt) -o test_omp_rr
+        ./test_omp_rr 1 1 | tee test_output.txt
+        grep -q "Number of reactions" test_output.txt
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: roadrunner-2.11.0-${{ matrix.os.name }}
+        path: ${{ github.workspace }}/package/*
+
+    - uses: actions/upload-release-asset@v1
+      if: github.event_name == 'release'
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      with:
+        upload_url: ${{ github.event.release.upload_url }}
+        asset_name: roadrunner-2.11.0-${{ matrix.os.name }}.tar.gz
+        asset_path: ${{ github.workspace }}/roadrunner-2.11.0-${{ matrix.os.name }}.tar.gz
+        asset_content_type: application/gzip
+
+  build_windows_msvc:
+    strategy:
+      matrix:
+        os: [windows-2022, windows-2025]
+      fail-fast: false
+    runs-on: ${{ matrix.os }}
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true' # for ilammy/msvc-dev-cmd
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+    - uses: actions/checkout@v4
+
+    # Ninja instead of the Visual Studio generator, to read the link line in build.ninja
+    - uses: ilammy/msvc-dev-cmd@v1
+
+    - name: Download LLVM
+      run: |
+        curl -sSL -o llvm.zip https://github.com/sys-bio/llvm-13.x/releases/download/v13.1/llvm-13.x-windows-msvc2022-x86_64-Release.zip
+        unzip -q llvm.zip -d llvm
+
+    - name: Compile libroadrunner dependencies
+      run: |
+        PREFIX=$(cygpath -m "$GITHUB_WORKSPACE")/deps
+        git clone --depth 1 --branch v2.3.7 --recurse-submodules https://github.com/sys-bio/libroadrunner-deps.git
+        cmake -G Ninja -B libroadrunner-deps/build -S libroadrunner-deps \
+          -DCMAKE_C_COMPILER=cl \
+          -DCMAKE_CXX_COMPILER=cl \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_INSTALL_PREFIX=$PREFIX
+        cmake --build libroadrunner-deps/build --parallel 4
+        cmake --install libroadrunner-deps/build
+
+    - name: Compile roadrunner
+      run: |
+        WORKSPACE=$(cygpath -m "$GITHUB_WORKSPACE")
+        curl -sSL https://github.com/sys-bio/roadrunner/archive/refs/tags/v2.11.0.tar.gz | tar -zx
+        cmake -G Ninja -B roadrunner-2.11.0/build -S roadrunner-2.11.0 \
+          -DCMAKE_C_COMPILER=cl \
+          -DCMAKE_CXX_COMPILER=cl \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DRR_DEPENDENCIES_INSTALL_PREFIX=$WORKSPACE/deps \
+          -DLLVM_INSTALL_PREFIX=$WORKSPACE/llvm \
+          -DBUILD_TESTS=OFF
+        cmake --build roadrunner-2.11.0/build --target roadrunner_c_api-static --parallel 4
+
+    - name: Package roadrunner
+      run: |
+        WORKSPACE=$(cygpath -m "$GITHUB_WORKSPACE")
+        mkdir -p package/lib package/include/rr/C
+        cp roadrunner-2.11.0/wrappers/C/*.h roadrunner-2.11.0/source/rrConstants.h roadrunner-2.11.0/source/rrExporter.h package/include/rr/C/
+
+        # Everything the shared C API links with is what the static one needs:
+        # the .lib files that exist are merged, the others are system libraries
+        cd roadrunner-2.11.0/build
+        libs=lib/roadrunner_c_api-static.lib
+        flags=""
+        set -f
+        for f in $(awk '/^build [^ ]*roadrunner_c_api\.dll / {found=1} found && /^  LINK_LIBRARIES = / {sub(/^  LINK_LIBRARIES = /, ""); print; exit}' build.ninja | sed 's/\$:/:/g; s|\\|/|g'); do
+          case "$f" in
+            *.lib) if [ -f "$f" ]; then libs="$libs $f"; else flags="$flags $f"; fi ;;
+          esac
+        done
+        flags="$flags $($WORKSPACE/llvm/bin/llvm-config.exe --system-libs)"
+        libs=$(printf '%s\n' $libs | awk '!seen[$0]++')
+        flags=$(printf '%s\n' $flags | awk '!seen[$0]++')
+        printf '%s\n' $libs
+        lib.exe -nologo -out:$WORKSPACE/package/lib/roadrunner_c_api.lib $libs
+        echo $flags > $WORKSPACE/package/link_flags.txt
+        cat $WORKSPACE/package/link_flags.txt
+
+        set +f
+        cd $WORKSPACE/package
+        tar -zcvf ../roadrunner-2.11.0-win64-msvc-${{ matrix.os }}.tar.gz *
+
+    - name: Test package
+      shell: cmd
+      working-directory: ode
+      run: |
+        set /p FLAGS=<..\package\link_flags.txt
+        cl /nologo /openmp /MD /I..\package\include\rr\C test_omp_rr.c /Fe:test_omp_rr.exe /link /LIBPATH:..\package\lib roadrunner_c_api.lib %FLAGS%
+        if errorlevel 1 exit /b 1
+        test_omp_rr.exe 1 1 > test_output.txt
+        type test_output.txt
+        findstr /C:"Number of reactions" test_output.txt
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: roadrunner-2.11.0-win64-msvc-${{ matrix.os }}
+        path: ${{ github.workspace }}\package\*
+
+    - uses: actions/upload-release-asset@v1
+      if: github.event_name == 'release'
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      with:
+        upload_url: ${{ github.event.release.upload_url }}
+        asset_name: roadrunner-2.11.0-win64-msvc-${{ matrix.os }}.tar.gz
+        asset_path: ${{ github.workspace }}\roadrunner-2.11.0-win64-msvc-${{ matrix.os }}.tar.gz
+        asset_content_type: application/gzip
