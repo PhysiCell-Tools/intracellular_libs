@@ -54,10 +54,11 @@ int main (int argc, char *argv[])
      RRVectorPtr vptr;
      RRCDataPtr result;  // start time, end time, and number of points
      static int idx_oxygen = 3;
+     int icell;  // declared outside of the loop for MSVC, whose OpenMP 2.0 rejects it in C
      
 //  #pragma omp parallel for private(rrHandle, vptr, result, idx_oxygen)
   #pragma omp parallel for 
-  for (int icell=0; icell<ncells; icell++)
+  for (icell=0; icell<ncells; icell++)
   {
    printf ("------------  cell %d  ---------------\n", icell);
 

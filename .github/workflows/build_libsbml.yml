@@ -75,6 +75,13 @@ jobs:
         cp -r /usr/include/sbml/ include/
         tar -zcvf ../libSBML-5.22.0-linux64-glibc${{ matrix.os.glibc }}.tar.gz *
 
+    - name: Test package
+      working-directory: fba
+      run: |
+        P=${{ github.workspace }}/libsbml-5.22.0/package
+        g++ -fopenmp -DLIBSBML_STATIC -I$P/include test_omp_sbml.cpp $P/lib/libsbml-static.a $P/lib/libxml2.a $P/lib/libzlib.a $P/lib/libbz2.a -o test_omp_sbml
+        ./test_omp_sbml 4 2
+
     - uses: actions/upload-artifact@v4
       with:
         name: libSBML-5.22.0-linux64-glibc${{ matrix.os.glibc }}
@@ -161,6 +168,13 @@ jobs:
         mkdir include
         cp -r /usr/local/include/sbml include/
         tar -zcvf ../libSBML-5.22.0-${{ matrix.os.name }}.tar.gz *
+
+    - name: Test package
+      working-directory: fba
+      run: |
+        P=${{ github.workspace }}/libsbml-5.22.0/package
+        $CXX -fopenmp -DLIBSBML_STATIC -I$P/include test_omp_sbml.cpp $P/lib/libsbml-static.a $P/lib/libxml2.a $P/lib/libzlib.a $P/lib/libbz2.a -o test_omp_sbml
+        ./test_omp_sbml 4 2
 
     - uses: actions/upload-artifact@v4
       with:
@@ -258,6 +272,13 @@ jobs:
         cp -r $MINGW_PREFIX/include/sbml/ include/
         tar -zcvf ../libSBML-5.22.0-win64-${{ matrix.os }}.tar.gz *
 
+    - name: Test package
+      working-directory: fba
+      run: |
+        P=$(cygpath -u "$GITHUB_WORKSPACE")/libsbml-5.22.0/package
+        g++ -fopenmp -DLIBSBML_STATIC -DLIBLAX_STATIC -I$P/include test_omp_sbml.cpp $P/lib/libsbml-static.a $P/lib/libxml2.a $P/lib/libzdll.a $P/lib/liblibbz2.a -lws2_32 -o test_omp_sbml.exe
+        ./test_omp_sbml.exe 4 2
+
     - uses: actions/upload-artifact@v4
       with:
         name: libSBML-5.22.0-win64-${{ matrix.os }}
@@ -328,6 +349,16 @@ jobs:
         ls package/lib
         cd package
         tar -zcvf ../libSBML-5.22.0-win64-msvc-${{ matrix.os }}.tar.gz *
+
+    - uses: ilammy/msvc-dev-cmd@v1
+
+    - name: Test package
+      shell: cmd
+      working-directory: fba
+      run: |
+        cl /nologo /openmp /EHsc /MD /DLIBSBML_STATIC /DLIBLAX_STATIC /I..\package\include test_omp_sbml.cpp /Fe:test_omp_sbml.exe /link /LIBPATH:..\package\lib libsbml-static.lib libxml2s.lib libiconv.lib zdll.lib libbz2.lib ws2_32.lib
+        if errorlevel 1 exit /b 1
+        test_omp_sbml.exe 4 2
 
     - uses: actions/upload-artifact@v4
       with:

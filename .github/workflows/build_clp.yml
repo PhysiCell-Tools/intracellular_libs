@@ -60,6 +60,14 @@ jobs:
         cp -r ${{ github.workspace }}/Osi-releases-0.108.12/include/* include/
         tar -zcvf ../Clp-1.17.11-linux64-glibc${{ matrix.os.glibc }}.tar.gz *
         
+    # Links the static libraries by path, as the shared ones are in the package too
+    - name: Test package
+      working-directory: fba
+      run: |
+        P=${{ github.workspace }}/Clp-releases-1.17.11/package
+        g++ -fopenmp -I$P/include test_omp_clp.cpp $P/lib/libClp.a $P/lib/libCoinUtils.a $(sed -n "s/^dependency_libs='\(.*\)'/\1/p" $P/lib/libClp.la $P/lib/libCoinUtils.la | tr ' ' '\n' | grep '^-l' | awk '!seen[$0]++') -o test_omp_clp
+        ./test_omp_clp 4 2
+
     - uses: actions/upload-artifact@v4
       with:
         name: Clp-1.17.11-linux64-glibc${{ matrix.os.glibc }}
@@ -135,6 +143,14 @@ jobs:
         cp -r ${{ github.workspace }}/CoinUtils-releases-2.11.13/include/* include/
         cp -r ${{ github.workspace }}/Osi-releases-0.108.12/include/* include/
         tar -zcvf ../Clp-1.17.11-${{ matrix.os.name }}.tar.gz *
+
+    # Links the static libraries by path, as the shared ones are in the package too
+    - name: Test package
+      working-directory: fba
+      run: |
+        P=${{ github.workspace }}/Clp-releases-1.17.11/package
+        $CXX -fopenmp -I$P/include test_omp_clp.cpp $P/lib/libClp.a $P/lib/libCoinUtils.a $(sed -n "s/^dependency_libs='\(.*\)'/\1/p" $P/lib/libClp.la $P/lib/libCoinUtils.la | tr ' ' '\n' | grep '^-l' | awk '!seen[$0]++') -o test_omp_clp
+        ./test_omp_clp 4 2
 
     - uses: actions/upload-artifact@v4
       with:
@@ -220,6 +236,13 @@ jobs:
         cp -r /${{ matrix.os.disk }}/a/intracellular_libs/intracellular_libs/Osi-releases-0.108.12/include/* include/
         tar -zcvf ../Clp-1.17.11-win64-${{ matrix.os.name }}.tar.gz *
 
+    - name: Test package
+      working-directory: fba
+      run: |
+        P=$(cygpath -u "$GITHUB_WORKSPACE")/Clp-releases-1.17.11/package
+        g++ -fopenmp -I$P/include test_omp_clp.cpp $P/lib/libClp.a $P/lib/libCoinUtils.a $(sed -n "s/^dependency_libs='\(.*\)'/\1/p" $P/lib/libClp.la $P/lib/libCoinUtils.la | tr ' ' '\n' | grep '^-l' | awk '!seen[$0]++') -o test_omp_clp.exe
+        ./test_omp_clp.exe 4 2
+
     - uses: actions/upload-artifact@v4
       with:
         name: Clp-1.17.11-win64-${{ matrix.os.name }}
@@ -268,7 +291,8 @@ jobs:
 
     - name: Compile Clp
       run: |
-        MSBuild.exe coin/Clp/Clp/MSVisualStudio/v17/Clp.sln "-t:libClp;libOsiClp" -p:Configuration=Release -p:Platform=x64 -m
+        # Without whole program optimization (/GL), so that the libraries link with other MSVC versions
+        MSBuild.exe coin/Clp/Clp/MSVisualStudio/v17/Clp.sln "-t:libClp;libOsiClp" -p:Configuration=Release -p:Platform=x64 -p:WholeProgramOptimization=false -m
         mkdir -p package/lib package/include/coin
         find coin -path "*x64/Release/*" -name "*.lib" -exec cp {} package/lib/ \;
         for d in coin/CoinUtils/CoinUtils/src coin/Osi/Osi/src/Osi coin/Clp/Clp/src coin/Clp/Clp/src/OsiClp; do
@@ -277,6 +301,16 @@ jobs:
         ls package/lib
         cd package
         tar -zcvf ../Clp-1.17.11-win64-msvc-${{ matrix.os.name }}.tar.gz *
+
+    - uses: ilammy/msvc-dev-cmd@v1
+
+    - name: Test package
+      shell: cmd
+      working-directory: fba
+      run: |
+        cl /nologo /openmp /EHsc /MD /I..\package\include test_omp_clp.cpp /Fe:test_omp_clp.exe /link /LIBPATH:..\package\lib libClp.lib libCoinUtils.lib
+        if errorlevel 1 exit /b 1
+        test_omp_clp.exe 4 2
 
     - uses: actions/upload-artifact@v4
       with:

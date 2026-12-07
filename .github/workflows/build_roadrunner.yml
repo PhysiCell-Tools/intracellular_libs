@@ -147,10 +147,12 @@ jobs:
     - name: Compile roadrunner
       run: |
         curl -sSL https://github.com/sys-bio/roadrunner/archive/refs/tags/v2.11.0.tar.gz | tar -zx
+        # Without an architecture, roadrunner builds for x86_64 on every Mac
         cmake -B roadrunner-2.11.0/build -S roadrunner-2.11.0 \
           -DCMAKE_BUILD_TYPE=Release \
           -DRR_DEPENDENCIES_INSTALL_PREFIX=${{ github.workspace }}/deps \
           -DLLVM_INSTALL_PREFIX=${{ github.workspace }}/llvm \
+          -DCMAKE_OSX_ARCHITECTURES=$(uname -m) \
           -DBUILD_TESTS=OFF
         cmake --build roadrunner-2.11.0/build --target roadrunner_c_api-static --parallel 4
 
@@ -231,15 +233,11 @@ jobs:
       with:
         msystem: ucrt64
         update: true
-        install: make
+        install: make git
         pacboy: gcc:p cmake:p ninja:p
 
-    # With Git for Windows, which handles the long paths of sundials' test answers
     - name: Download sources
-      shell: bash
       run: |
-        git config --global core.longpaths true
-        git config --global core.autocrlf false
         git clone --depth 1 --branch v2.3.7 --recurse-submodules https://github.com/sys-bio/libroadrunner-deps.git
         curl -sSL https://github.com/sys-bio/roadrunner/archive/refs/tags/v2.11.0.tar.gz | tar -zx
 
@@ -285,6 +283,8 @@ jobs:
 
     - name: Compile libroadrunner dependencies
       run: |
+        # With MinGW, libsbml, libnuml and libsedml name their targets as on Unix (sbml-static, ...)
+        sed -i 's/(WIN32)/(MSVC)/' libroadrunner-deps/third_party/CMakeLists.txt
         # gcc 15 defaults to C23, in which clapack's K&R style declarations do not compile
         cmake -G Ninja -B libroadrunner-deps/build -S libroadrunner-deps \
           -DCMAKE_C_COMPILER=gcc \
@@ -298,8 +298,10 @@ jobs:
     - name: Compile roadrunner
       run: |
         WORKSPACE=$(cygpath -m "$GITHUB_WORKSPACE")
-        # FindLLVM renames the LLVM libraries to MSVC names on any Windows, MinGW included
+        # FindLLVM renames the LLVM libraries to MSVC names on any Windows, and the libsbml
+        # target has its MSVC name on any Windows, MinGW included
         sed -i 's/if (WIN32)/if (MSVC)/' roadrunner-2.11.0/cmake/FindLLVM.cmake
+        sed -i 's/^if (WIN32)$/if (MSVC)/; s/^endif (WIN32)$/endif (MSVC)/' roadrunner-2.11.0/CMakeLists.txt
         cmake -G "MSYS Makefiles" -B roadrunner-2.11.0/build -S roadrunner-2.11.0 \
           -DCMAKE_C_COMPILER=gcc \
           -DCMAKE_CXX_COMPILER=g++ \
