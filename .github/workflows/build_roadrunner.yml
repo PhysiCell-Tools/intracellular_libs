@@ -8,7 +8,8 @@ on:
 # roadrunner v2.11.0 is built against LLVM 13 and libroadrunner-deps v2.3.7, as upstream does.
 # LLVM is always the sys-bio prebuilt one. The dependencies are compiled here, except on macOS
 # where roadrunner is built with AppleClang against the prebuilt dependencies: link the package
-# with -lc++ there (it is in link_flags.txt).
+# with -lc++ there (it is in link_flags.txt). There is no prebuilt LLVM for MinGW, so the msys2
+# job compiles it (X86 only) and caches it.
 #
 # Each package has a single static library (roadrunner, its dependencies and the LLVM
 # libraries it needs), the C API headers in include/rr/C, and link_flags.txt with the system
@@ -39,8 +40,10 @@ jobs:
     - name: Compile libroadrunner dependencies
       run: |
         git clone --depth 1 --branch v2.3.7 --recurse-submodules https://github.com/sys-bio/libroadrunner-deps.git
+        # gcc 15 defaults to C23, in which clapack's K&R style declarations do not compile
         cmake -B libroadrunner-deps/build -S libroadrunner-deps \
           -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_C_FLAGS=-std=gnu17 \
           -DCMAKE_INSTALL_PREFIX=${{ github.workspace }}/deps
         cmake --build libroadrunner-deps/build --parallel 4
         cmake --install libroadrunner-deps/build
@@ -119,13 +122,14 @@ jobs:
     strategy:
       matrix:
         os: [
-          {image: macos-15-intel, gcc: "15", macosx_deployment_target: "11.0", name: osx-x86_64, prebuilt: macos-15-x86_64},
-          {image: macos-15, gcc: "15", macosx_deployment_target: "11.0", name: osx-15-arm64, prebuilt: macos-14-arm64},
+          {image: macos-15-intel, gcc: "15", macosx_deployment_target: "13.3", name: osx-x86_64, prebuilt: macos-15-x86_64},
+          {image: macos-15, gcc: "15", macosx_deployment_target: "13.3", name: osx-15-arm64, prebuilt: macos-14-arm64},
           # macos-26 not working yet
-          # {image: macos-26, gcc: "15", macosx_deployment_target: "11.0", name: osx-26-arm64, prebuilt: macos-14-arm64}
+          # {image: macos-26, gcc: "15", macosx_deployment_target: "13.3", name: osx-26-arm64, prebuilt: macos-14-arm64}
         ]
       fail-fast: false
     runs-on: ${{ matrix.os.image }}
+    # The libc++ of Xcode 16 needs 13.3 for std::to_chars, which roadrunner uses
     env:
       MACOSX_DEPLOYMENT_TARGET: ${{ matrix.os.macosx_deployment_target }}
 
@@ -209,6 +213,165 @@ jobs:
         asset_path: ${{ github.workspace }}/roadrunner-2.11.0-${{ matrix.os.name }}.tar.gz
         asset_content_type: application/gzip
 
+  build_windows:
+    strategy:
+      matrix:
+        os: [windows-2022, windows-2025]
+      fail-fast: false
+    runs-on: ${{ matrix.os }}
+
+    defaults:
+      run:
+        shell: msys2 {0}
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: msys2/setup-msys2@v2
+      with:
+        msystem: ucrt64
+        update: true
+        install: make
+        pacboy: gcc:p cmake:p ninja:p
+
+    # With Git for Windows, which handles the long paths of sundials' test answers
+    - name: Download sources
+      shell: bash
+      run: |
+        git config --global core.longpaths true
+        git config --global core.autocrlf false
+        git clone --depth 1 --branch v2.3.7 --recurse-submodules https://github.com/sys-bio/libroadrunner-deps.git
+        curl -sSL https://github.com/sys-bio/roadrunner/archive/refs/tags/v2.11.0.tar.gz | tar -zx
+
+    - uses: actions/cache/restore@v4
+      id: llvm-cache
+      with:
+        path: llvm
+        key: llvm-13.0.1-x86-ucrt64-${{ matrix.os }}
+
+    - name: Compile LLVM
+      if: steps.llvm-cache.outputs.cache-hit != 'true'
+      run: |
+        curl -sSL https://github.com/llvm/llvm-project/releases/download/llvmorg-13.0.1/llvm-13.0.1.src.tar.xz | tar -Jx
+        # LLVM 13 relies on <cstdint> being included transitively, which it no longer is with gcc 13+
+        cmake -G Ninja -B llvm-build -S llvm-13.0.1.src \
+          -DCMAKE_C_COMPILER=gcc \
+          -DCMAKE_CXX_COMPILER=g++ \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_CXX_FLAGS="-include cstdint" \
+          -DCMAKE_INSTALL_PREFIX=$(cygpath -m "$GITHUB_WORKSPACE")/llvm \
+          -DLLVM_TARGETS_TO_BUILD=X86 \
+          -DLLVM_BUILD_TOOLS=OFF \
+          -DLLVM_BUILD_UTILS=OFF \
+          -DLLVM_INCLUDE_TESTS=OFF \
+          -DLLVM_INCLUDE_EXAMPLES=OFF \
+          -DLLVM_INCLUDE_BENCHMARKS=OFF \
+          -DLLVM_INCLUDE_DOCS=OFF \
+          -DLLVM_ENABLE_BINDINGS=OFF \
+          -DLLVM_ENABLE_ZLIB=OFF \
+          -DLLVM_ENABLE_TERMINFO=OFF \
+          -DLLVM_ENABLE_LIBXML2=OFF
+        cmake --build llvm-build --parallel 4
+        cmake --build llvm-build --target llvm-config
+        cmake --install llvm-build
+        cp llvm-build/bin/llvm-config.exe llvm/bin/
+
+    # Saved right away, so that a later failure does not throw the LLVM build away
+    - uses: actions/cache/save@v4
+      if: steps.llvm-cache.outputs.cache-hit != 'true'
+      with:
+        path: llvm
+        key: llvm-13.0.1-x86-ucrt64-${{ matrix.os }}
+
+    - name: Compile libroadrunner dependencies
+      run: |
+        # gcc 15 defaults to C23, in which clapack's K&R style declarations do not compile
+        cmake -G Ninja -B libroadrunner-deps/build -S libroadrunner-deps \
+          -DCMAKE_C_COMPILER=gcc \
+          -DCMAKE_CXX_COMPILER=g++ \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_C_FLAGS=-std=gnu17 \
+          -DCMAKE_INSTALL_PREFIX=$(cygpath -m "$GITHUB_WORKSPACE")/deps
+        cmake --build libroadrunner-deps/build --parallel 4
+        cmake --install libroadrunner-deps/build
+
+    - name: Compile roadrunner
+      run: |
+        WORKSPACE=$(cygpath -m "$GITHUB_WORKSPACE")
+        # FindLLVM renames the LLVM libraries to MSVC names on any Windows, MinGW included
+        sed -i 's/if (WIN32)/if (MSVC)/' roadrunner-2.11.0/cmake/FindLLVM.cmake
+        cmake -G "MSYS Makefiles" -B roadrunner-2.11.0/build -S roadrunner-2.11.0 \
+          -DCMAKE_C_COMPILER=gcc \
+          -DCMAKE_CXX_COMPILER=g++ \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DRR_DEPENDENCIES_INSTALL_PREFIX=$WORKSPACE/deps \
+          -DLLVM_INSTALL_PREFIX=$WORKSPACE/llvm \
+          -DBUILD_TESTS=OFF
+        cmake --build roadrunner-2.11.0/build --target roadrunner_c_api-static --parallel 4
+
+    - name: Package roadrunner
+      run: |
+        WORKSPACE=$(cygpath -m "$GITHUB_WORKSPACE")
+        mkdir -p package/lib package/include/rr/C
+        cp roadrunner-2.11.0/wrappers/C/*.h roadrunner-2.11.0/source/rrConstants.h roadrunner-2.11.0/source/rrExporter.h package/include/rr/C/
+
+        # Everything the shared C API links with is what the static one needs.
+        # The libraries are in a response file, and ar needs Windows paths.
+        cd roadrunner-2.11.0/build/wrappers/C
+        libs=$WORKSPACE/roadrunner-2.11.0/build/lib/libroadrunner_c_api-static.a
+        flags=""
+        add_flag() { case " $flags " in *" $1 "*) ;; *) flags="$flags $1" ;; esac; }
+        set -f
+        set -- $(for t in $(cat CMakeFiles/roadrunner_c_api.dir/link.txt); do case "$t" in @*) cat "${t#@}" ;; *) echo "$t" ;; esac; done)
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            -o) shift ;;
+            -l*|-pthread) add_flag "$1" ;;
+            -*) ;;
+            CMakeFiles/*) ;;
+            *.dll.a) n=${1##*/}; n=${n#lib}; add_flag "-l${n%%.*}" ;;
+            *.a) libs="$libs $(cygpath -m "$(realpath "$1")")" ;;
+          esac
+          shift
+        done
+        for f in $($WORKSPACE/llvm/bin/llvm-config.exe --system-libs); do add_flag "$f"; done
+        libs=$(printf '%s\n' $libs | awk '!seen[$0]++')
+        printf '%s\n' $libs
+        { echo "create $WORKSPACE/package/lib/libroadrunner_c_api.a"
+          for l in $libs; do echo "addlib $l"; done
+          echo "save"
+          echo "end"
+        } | ar -M
+        echo $flags > $WORKSPACE/package/link_flags.txt
+        cat $WORKSPACE/package/link_flags.txt
+
+        set +f
+        cd $WORKSPACE/package
+        tar -zcvf ../roadrunner-2.11.0-win64-${{ matrix.os }}.tar.gz *
+
+    - name: Test package
+      working-directory: ode
+      run: |
+        gcc -fopenmp -c -I../package/include/rr/C test_omp_rr.c -o test_omp_rr.o
+        g++ -fopenmp test_omp_rr.o -L../package/lib -lroadrunner_c_api $(cat ../package/link_flags.txt) -o test_omp_rr.exe
+        ./test_omp_rr.exe 1 1 | tee test_output.txt
+        grep -q "Number of reactions" test_output.txt
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: roadrunner-2.11.0-win64-${{ matrix.os }}
+        path: ${{ github.workspace }}\package\*
+
+    - uses: actions/upload-release-asset@v1
+      if: github.event_name == 'release'
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      with:
+        upload_url: ${{ github.event.release.upload_url }}
+        asset_name: roadrunner-2.11.0-win64-${{ matrix.os }}.tar.gz
+        asset_path: ${{ github.workspace }}\roadrunner-2.11.0-win64-${{ matrix.os }}.tar.gz
+        asset_content_type: application/gzip
+
   build_windows_msvc:
     strategy:
       matrix:
@@ -236,6 +399,8 @@ jobs:
     - name: Compile libroadrunner dependencies
       run: |
         PREFIX=$(cygpath -m "$GITHUB_WORKSPACE")/deps
+        # sundials' test answers have paths longer than MAX_PATH
+        git config --global core.longpaths true
         git clone --depth 1 --branch v2.3.7 --recurse-submodules https://github.com/sys-bio/libroadrunner-deps.git
         cmake -G Ninja -B libroadrunner-deps/build -S libroadrunner-deps \
           -DCMAKE_C_COMPILER=cl \
