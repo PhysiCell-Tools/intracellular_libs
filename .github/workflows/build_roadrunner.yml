@@ -8,8 +8,8 @@ on:
 # roadrunner v2.11.0 is built against LLVM 13 and libroadrunner-deps v2.3.7, as upstream does.
 # LLVM is always the sys-bio prebuilt one. The dependencies are compiled here, except on macOS
 # where roadrunner is built with AppleClang against the prebuilt dependencies: link the package
-# with -lc++ there (it is in link_flags.txt). There is no prebuilt LLVM for MinGW, so the msys2
-# job compiles it (X86 only) and caches it.
+# with -lc++ there (it is in link_flags.txt). There is no prebuilt LLVM for the MinGW-w64 gcc of
+# MSYS2 UCRT64, so the msys2 job compiles it (X86 only) and caches it.
 #
 # Each package has a single static library (roadrunner, its dependencies and the LLVM
 # libraries it needs), the C API headers in include/rr/C, and link_flags.txt with the system
@@ -233,8 +233,12 @@ jobs:
       with:
         msystem: ucrt64
         update: true
-        install: make git
-        pacboy: gcc:p cmake:p ninja:p
+        install: >-
+          make
+          git
+          mingw-w64-ucrt-x86_64-gcc
+          mingw-w64-ucrt-x86_64-cmake
+          mingw-w64-ucrt-x86_64-ninja
 
     - name: Download sources
       run: |
@@ -283,8 +287,10 @@ jobs:
 
     - name: Compile libroadrunner dependencies
       run: |
-        # With MinGW, libsbml, libnuml and libsedml name their targets as on Unix (sbml-static, ...)
+        # With MinGW-w64 gcc, libsbml, libnuml and libsedml name their targets as on Unix (sbml-static, ...)
         sed -i 's/(WIN32)/(MSVC)/' libroadrunner-deps/third_party/CMakeLists.txt
+        # The UCRT headers declare close(int), which hides the close(HANDLE) Poco defines for wepoll
+        sed -i 's/::close(epollfd)/::epoll_close(epollfd)/' libroadrunner-deps/third_party/poco/Net/src/SocketImpl.cpp
         # gcc 15 defaults to C23, in which clapack's K&R style declarations do not compile
         cmake -G Ninja -B libroadrunner-deps/build -S libroadrunner-deps \
           -DCMAKE_C_COMPILER=gcc \
@@ -299,7 +305,7 @@ jobs:
       run: |
         WORKSPACE=$(cygpath -m "$GITHUB_WORKSPACE")
         # FindLLVM renames the LLVM libraries to MSVC names on any Windows, and the libsbml
-        # target has its MSVC name on any Windows, MinGW included
+        # target has its MSVC name on any Windows, MinGW-w64 gcc included
         sed -i 's/if (WIN32)/if (MSVC)/' roadrunner-2.11.0/cmake/FindLLVM.cmake
         sed -i 's/^if (WIN32)$/if (MSVC)/; s/^endif (WIN32)$/endif (MSVC)/' roadrunner-2.11.0/CMakeLists.txt
         cmake -G "MSYS Makefiles" -B roadrunner-2.11.0/build -S roadrunner-2.11.0 \
@@ -404,6 +410,9 @@ jobs:
         # sundials' test answers have paths longer than MAX_PATH
         git config --global core.longpaths true
         git clone --depth 1 --branch v2.3.7 --recurse-submodules https://github.com/sys-bio/libroadrunner-deps.git
+        # Otherwise the Poco objects ask the linker for PocoFoundationmd.lib and co, which are merged
+        # into roadrunner_c_api.lib (roadrunner defines it for its own objects)
+        export CXXFLAGS=/DPOCO_NO_AUTOMATIC_LIBS
         cmake -G Ninja -B libroadrunner-deps/build -S libroadrunner-deps \
           -DCMAKE_C_COMPILER=cl \
           -DCMAKE_CXX_COMPILER=cl \

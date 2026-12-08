@@ -97,6 +97,9 @@ int main(int argc, char* argv[])
         printf("Provide args:  <num cells> <num threads>\n");
         exit(1);
     }
+    // Unbuffered, so that the output shows how far a crashing run went
+    setvbuf(stdout, NULL, _IONBF, 0);
+
     int ncells = atoi(argv[1]);
     printf("------  # of cells = %d\n\n", ncells);
     int nthreads = atoi(argv[2]);

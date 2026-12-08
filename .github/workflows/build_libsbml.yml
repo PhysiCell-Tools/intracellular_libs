@@ -209,8 +209,28 @@ jobs:
       with:
         msystem: ucrt64
         update: true
-        install: flex bison make git
-        pacboy: binutils:p gcc:p headers:p gcc-libs:p libwinpthread:p python:p python-zstandard:p python-cffi:p ca-certificates:p diffutils:p python-pip:p python-numpy:p lapack:p openblas:p cmake:p tools:p
+        install: >-
+          flex
+          bison
+          make
+          git
+          mingw-w64-ucrt-x86_64-binutils
+          mingw-w64-ucrt-x86_64-gcc
+          mingw-w64-ucrt-x86_64-headers
+          mingw-w64-ucrt-x86_64-gcc-libs
+          mingw-w64-ucrt-x86_64-libwinpthread
+          mingw-w64-ucrt-x86_64-python
+          mingw-w64-ucrt-x86_64-python-zstandard
+          mingw-w64-ucrt-x86_64-python-cffi
+          mingw-w64-ucrt-x86_64-ca-certificates
+          mingw-w64-ucrt-x86_64-diffutils
+          mingw-w64-ucrt-x86_64-python-pip
+          mingw-w64-ucrt-x86_64-python-numpy
+          mingw-w64-ucrt-x86_64-lapack
+          mingw-w64-ucrt-x86_64-openblas
+          mingw-w64-ucrt-x86_64-cmake
+          mingw-w64-ucrt-x86_64-tools
+          mingw-w64-ucrt-x86_64-gdb
     
     - name: Compile libSBML dependencies
       run: |
@@ -276,8 +296,11 @@ jobs:
       working-directory: fba
       run: |
         P=$(cygpath -u "$GITHUB_WORKSPACE")/libsbml-5.22.0/package
-        g++ -fopenmp -DLIBSBML_STATIC -DLIBLAX_STATIC -I$P/include test_omp_sbml.cpp $P/lib/libsbml-static.a $P/lib/libxml2.a $P/lib/libzdll.a $P/lib/liblibbz2.a -lws2_32 -o test_omp_sbml.exe
-        ./test_omp_sbml.exe 4 2
+        g++ -g -fopenmp -DLIBSBML_STATIC -DLIBLAX_STATIC -I$P/include test_omp_sbml.cpp $P/lib/libsbml-static.a $P/lib/libxml2.a $P/lib/libzdll.a $P/lib/liblibbz2.a -lws2_32 -o test_omp_sbml.exe
+        # Single threaded first, and a backtrace if it crashes
+        for args in "1 1" "4 2"; do
+          ./test_omp_sbml.exe $args || { gdb -q -batch -ex run -ex "thread apply all bt" --args ./test_omp_sbml.exe $args; exit 1; }
+        done
 
     - uses: actions/upload-artifact@v4
       with:

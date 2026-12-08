@@ -188,8 +188,21 @@ jobs:
       with:
         msystem: ucrt64
         update: true
-        install: make
-        pacboy: gcc:p gcc-libs:p toolchain:p python-pip:p python-numpy:p lapack:p openblas:p libxml2:p bzip2:p libdeflate:p blas:p cblas:p lapacke:p
+        install: >-
+          make
+          mingw-w64-ucrt-x86_64-gcc
+          mingw-w64-ucrt-x86_64-gcc-libs
+          mingw-w64-ucrt-x86_64-toolchain
+          mingw-w64-ucrt-x86_64-python-pip
+          mingw-w64-ucrt-x86_64-python-numpy
+          mingw-w64-ucrt-x86_64-lapack
+          mingw-w64-ucrt-x86_64-openblas
+          mingw-w64-ucrt-x86_64-libxml2
+          mingw-w64-ucrt-x86_64-bzip2
+          mingw-w64-ucrt-x86_64-libdeflate
+          mingw-w64-ucrt-x86_64-blas
+          mingw-w64-ucrt-x86_64-cblas
+          mingw-w64-ucrt-x86_64-lapacke
         
     
     - name: Compile CoinUtils
